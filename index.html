@@ -1,0 +1,663 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
+<title>春节烟花 广角版 🎆</title>
+<style>
+  :root{
+    --txt:#eaf1ff; --muted:#b8c6e6;
+    --panel: rgba(10,16,34,.62);
+    --line: rgba(44,64,110,.55);
+    --shadow: 0 12px 30px rgba(0,0,0,.45);
+    --gold:#f7d16b; --red:#ff2d55;
+  }
+  html,body{height:100%; margin:0; overflow:hidden;
+    background: radial-gradient(1300px 900px at 40% 25%, #08224a, #030616);
+    color:var(--txt);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+  }
+  canvas{position:fixed; inset:0; width:100%; height:100%; display:block;}
+  #hud{position:fixed; left:14px; top:14px; z-index:10; display:flex; flex-direction:column; gap:10px;}
+  .pill{
+    background:var(--panel);
+    border:1px solid var(--line);
+    border-radius:14px;
+    box-shadow:var(--shadow);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    padding:10px 12px;
+    max-width:min(560px,92vw);
+  }
+  .pill small{display:block; color:var(--muted); margin-top:4px; line-height:1.45;}
+  .row{display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-top:8px;}
+  button{
+    cursor:pointer; border:none; border-radius:12px; padding:9px 12px; font-weight:900;
+    background: rgba(255,255,255,.08); color:var(--txt);
+    border:1px solid rgba(255,255,255,.14);
+  }
+  button.primary{
+    background: linear-gradient(90deg, rgba(247,209,107,.95), rgba(255,45,85,.95));
+    color:#23060c; border:none;
+  }
+  #toast{
+    position:fixed; left:50%; top:18px; transform:translateX(-50%);
+    z-index:20; pointer-events:none;
+    padding:10px 14px; border-radius:999px;
+    background: rgba(10,16,34,.72);
+    border:1px solid var(--line);
+    box-shadow: var(--shadow);
+    opacity:0; transition: opacity .25s ease, transform .25s ease;
+    color:var(--txt); font-weight:900;
+  }
+  #toast.show{opacity:1; transform:translateX(-50%) translateY(6px);}
+  #hint{position:fixed; left:14px; bottom:14px; z-index:10;}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<div id="hud">
+  <div class="pill">
+    <div style="font-weight:900;">春节烟花 广角控量版 🎆</div>
+    <small>点一下在画面内爆炸。按住连发。自动表演会控数量，不会糊。</small>
+    <div class="row">
+      <button id="autoBtn" class="primary">自动表演：开</button>
+      <button id="densityBtn">密度：中</button>
+      <button id="shotBtn">截图 PNG</button>
+    </div>
+  </div>
+</div>
+<div id="toast">新年快乐！</div>
+<div id="hint" class="pill"><small id="status">准备就绪：轻点屏幕 🎇</small></div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d', { alpha:true });
+  const toast = document.getElementById('toast');
+  const statusEl = document.getElementById('status');
+  const autoBtn = document.getElementById('autoBtn');
+  const densityBtn = document.getElementById('densityBtn');
+  const shotBtn = document.getElementById('shotBtn');
+
+  // ---------- Utilities ----------
+  const clamp = (v,a,b)=>Math.max(a,Math.min(b,v));
+  const rand = (a,b)=>a+Math.random()*(b-a);
+  const pick = (arr)=>arr[(Math.random()*arr.length)|0];
+
+  const DPR = ()=>Math.min(2, window.devicePixelRatio || 1);
+  function resize(){
+    const d = DPR();
+    canvas.width = Math.floor(innerWidth * d);
+    canvas.height = Math.floor(innerHeight * d);
+    ctx.setTransform(d,0,0,d,0,0);
+  }
+  addEventListener('resize', resize);
+  resize();
+
+  function popToast(text){
+    toast.textContent = text;
+    toast.classList.add('show');
+    clearTimeout(popToast._t);
+    popToast._t = setTimeout(()=>toast.classList.remove('show'), 1200);
+  }
+
+  // ---------- Wide-angle "camera" mapping ----------
+  // We keep a virtual world where x spans wider than screen, y is "sky height".
+  // Then map world->screen with a mild perspective so it feels like wide-angle.
+  const cam = {
+    // world view extents (auto scales by aspect)
+    wx: 120, // world width
+    wy: 70,  // world height
+    // safe frame in screen pixels
+    safePx: 90
+  };
+
+  function worldToScreen(wx, wy){
+    // mild perspective: compress with height (wide-angle vibe)
+    const sx = innerWidth * 0.5 + (wx / cam.wx) * innerWidth * 0.56;
+    const p = 1 - (wy / cam.wy) * 0.22; // higher -> slightly tighter
+    const sy = innerHeight * 0.90 - (wy / cam.wy) * innerHeight * 0.78;
+    return { x: innerWidth*0.5 + (sx-innerWidth*0.5)*p, y: sy };
+  }
+
+  function screenToWorld(sx, sy){
+    // Inverse approx (good enough for clicking):
+    const nx = (sx - innerWidth*0.5) / (innerWidth*0.56);
+    const wy = clamp((innerHeight*0.90 - sy) / (innerHeight*0.78) * cam.wy, 6, cam.wy-6);
+    const p = 1 - (wy / cam.wy) * 0.22;
+    const wx = (nx / Math.max(0.55, p)) * cam.wx;
+    return { x: clamp(wx, -cam.wx*0.48, cam.wx*0.48), y: wy };
+  }
+
+  function clampToSafeScreen(sx, sy){
+    const m = cam.safePx;
+    return { x: clamp(sx, m, innerWidth-m), y: clamp(sy, m, innerHeight-m) };
+  }
+
+  function safeWorldFromScreen(sx, sy){
+    const s = clampToSafeScreen(sx, sy);
+    const w = screenToWorld(s.x, s.y);
+    // also keep a "safe sky band" so it never pops too low/high
+    w.y = clamp(w.y, 10, cam.wy - 10);
+    return w;
+  }
+
+  // ---------- Palette ----------
+  const palette = [
+    {h:350,s:95,l:58}, // 春节红
+    {h: 38,s:95,l:60}, // 金
+    {h: 22,s:92,l:58}, // 橘金
+    {h:338,s:92,l:62}, // 粉红
+    {h:190,s:90,l:62}, // 青
+    {h:265,s:88,l:68}  // 紫
+  ];
+  const blessings = ["新年快乐","万事如意","恭喜发财","平安喜乐","好运连连","心想事成","阖家幸福"];
+
+  function hsl(c,a=1){ return `hsla(${c.h} ${c.s}% ${c.l}% / ${a})`; }
+  function pickColor(){
+    const c = pick(palette);
+    return {h:c.h + rand(-8,8), s:c.s, l:c.l};
+  }
+
+  function pickType(){
+    const r = Math.random();
+    if(r < 0.16) return 'willow';
+    if(r < 0.30) return 'ring';
+    if(r < 0.44) return 'spiral';
+    if(r < 0.58) return 'crackle';
+    if(r < 0.72) return 'double';
+    if(r < 0.84) return 'heart';
+    return 'burst';
+  }
+
+  // ---------- Density / rate control ----------
+  // We control:
+  // - Max rockets on screen
+  // - Max particles total
+  // - Explosion size based on load
+  // - Auto-show rate
+  const DENSITY_PRESETS = {
+    low:  { maxRockets: 2, maxParticles: 9000,  burstScale: 0.75, autoEvery: 1.15 },
+    mid:  { maxRockets: 3, maxParticles: 13000, burstScale: 1.00, autoEvery: 0.95 },
+    high: { maxRockets: 4, maxParticles: 17000, burstScale: 1.20, autoEvery: 0.80 },
+  };
+  let densityKey = 'mid';
+  let cfg = DENSITY_PRESETS[densityKey];
+
+  function setDensity(key){
+    densityKey = key;
+    cfg = DENSITY_PRESETS[key];
+    densityBtn.textContent = `密度：${key==='low'?'低':key==='mid'?'中':'高'}`;
+    popToast(key==='low'?'清爽取景 🧊':'');
+    if(key==='high') popToast('热闹但不糊 🔥');
+  }
+
+  densityBtn.addEventListener('click', ()=>{
+    setDensity(densityKey==='mid'?'high':densityKey==='high'?'low':'mid');
+  });
+
+  // ---------- Background (stars + simple skyline) ----------
+  const stars = Array.from({length: 150}, () => ({
+    x: Math.random()*innerWidth,
+    y: Math.random()*innerHeight*0.55,
+    r: Math.random()*1.4 + 0.2,
+    a: Math.random()*0.55 + 0.18
+  }));
+
+  function drawSkyline(){
+    const h = innerHeight;
+    ctx.save();
+    ctx.globalAlpha = 0.9;
+    ctx.fillStyle = 'rgba(4,7,21,.92)';
+    const baseY = h - 76;
+    for(let i=0;i<62;i++){
+      const w = rand(18,52);
+      const bh = rand(40,170);
+      const x = (i/62)*innerWidth + rand(-14,14);
+      ctx.fillRect(x, baseY - bh, w, bh);
+    }
+    ctx.restore();
+  }
+
+  // ---------- Particle system (core + micro-sparks + meteor trail) ----------
+  // We draw each particle as:
+  // - a core "big dot" (filled circle)
+  // - a micro cluster around it (procedural: several small dots)
+  // - a meteor tail (a line from previous positions with alpha falloff)
+  const rockets = [];
+  const particles = [];
+  let particleCount = 0;
+
+  // Each particle keeps a short history for trail rendering
+  const TRAIL_LEN = 10;
+
+  function newTrail(x,y){
+    const arr = new Array(TRAIL_LEN);
+    for(let i=0;i<TRAIL_LEN;i++) arr[i] = {x,y};
+    return arr;
+  }
+
+  function addParticle(p){
+    if(particleCount >= cfg.maxParticles) return false;
+    particles.push(p);
+    particleCount++;
+    return true;
+  }
+
+  function launchTo(targetW){
+    if(rockets.length >= cfg.maxRockets) return false;
+
+    const startW = { x: targetW.x + rand(-10,10), y: 2 }; // near ground
+    const color = pickColor();
+    rockets.push({
+      x: startW.x,
+      y: startW.y,
+      // move towards target in world space
+      tx: targetW.x,
+      ty: targetW.y,
+      t: 0,
+      dur: rand(0.65, 0.95),
+      color,
+      type: pickType()
+    });
+    return true;
+  }
+
+  function explode(worldX, worldY, color, type){
+    // control explosion size by current load
+    const load = particleCount / cfg.maxParticles;
+    const scale = cfg.burstScale * clamp(1.05 - load*0.7, 0.55, 1.05);
+
+    // helper for adding a "spark particle"
+    const spawn = (vx, vy, life, radius, col, gravity, drag, twinkle=0.0, kind='spark') => {
+      return addParticle({
+        x: worldX, y: worldY,
+        vx, vy,
+        g: gravity,
+        drag,
+        life,
+        age: 0,
+        r: radius,
+        c: col,
+        tw: twinkle,
+        kind,
+        trail: newTrail(worldX, worldY),
+        microSeed: Math.random()*9999
+      });
+    };
+
+    // some types are custom
+    if(type === 'heart'){
+      const N = Math.floor(520 * scale);
+      const c = (Math.random()<0.5) ? {h:350,s:95,l:58} : {h:38,s:95,l:60};
+      for(let i=0;i<N;i++){
+        const t = (i/N)*Math.PI*2;
+        const hx = 16*Math.pow(Math.sin(t),3);
+        const hy = 13*Math.cos(t)-5*Math.cos(2*t)-2*Math.cos(3*t)-Math.cos(4*t);
+        const s = 0.22 * scale;
+        const vx = hx*s + rand(-0.25,0.25);
+        const vy = -hy*s + rand(-0.25,0.25);
+        spawn(vx, vy, rand(1.25,1.9), rand(1.5,2.5), c, 8.8, 0.991, 0.35);
+      }
+      popToast("比心🫶 " + pick(blessings));
+      return;
+    }
+
+    if(type === 'spiral'){
+      const N = Math.floor(380 * scale);
+      const base = color;
+      for(let i=0;i<N;i++){
+        const a = (i/N)*Math.PI*2;
+        const sp = rand(3.2,7.6) * scale;
+        const twist = 1.4 * scale;
+        const vx = Math.cos(a)*sp - Math.sin(a)*twist;
+        const vy = Math.sin(a)*sp + Math.cos(a)*twist;
+        spawn(vx, vy, rand(1.0,1.7), rand(1.3,2.2), (Math.random()<0.18)?{h:38,s:95,l:60}:base, 10.8, 0.990, 0.25);
+      }
+      return;
+    }
+
+    if(type === 'double'){
+      const base = color;
+      const N1 = Math.floor(180 * scale);
+      for(let i=0;i<N1;i++){
+        const a = Math.random()*Math.PI*2;
+        const sp = rand(2.4,5.3) * scale;
+        spawn(Math.cos(a)*sp, Math.sin(a)*sp, rand(0.7,1.1), rand(1.2,2.0), base, 11.6, 0.989, 0.22);
+      }
+      // second boom delayed but lighter if loaded
+      const delay = 160 + Math.random()*160;
+      setTimeout(()=>{
+        const load2 = particleCount / cfg.maxParticles;
+        const scale2 = scale * clamp(1.0 - load2*0.55, 0.55, 1.0);
+        const c2 = (Math.random()<0.5) ? {h:38,s:95,l:60} : {h:350,s:95,l:58};
+        const N2 = Math.floor(320 * scale2);
+        for(let i=0;i<N2;i++){
+          const a = Math.random()*Math.PI*2;
+          const sp = rand(4.0,8.8) * scale2;
+          spawn(Math.cos(a)*sp, Math.sin(a)*sp, rand(1.1,2.0), rand(1.4,2.4), c2, 12.6, 0.988, 0.35);
+        }
+      }, delay);
+      return;
+    }
+
+    // default families
+    const base = color;
+    const isWillow = type==='willow';
+    const isRing = type==='ring';
+    const isCrackle = type==='crackle';
+
+    const N = Math.floor((isWillow?240:isRing?210:isCrackle?220:260) * scale);
+    for(let i=0;i<N;i++){
+      const a = Math.random()*Math.PI*2;
+      let sp = rand(3.2,8.8) * scale * (isWillow?0.95:1.0);
+      let vx = Math.cos(a)*sp;
+      let vy = Math.sin(a)*sp;
+
+      if(isRing) vy *= 0.35;
+
+      const col = (Math.random()<0.18) ? {h:38,s:95,l:60} : base;
+      const life = isWillow ? rand(1.5,2.8) : rand(1.1,2.1);
+      const r = isWillow ? rand(1.6,2.8) : rand(1.3,2.4);
+      const g = isWillow ? 9.8 : 12.8;
+      const drag = isWillow ? 0.986 : 0.989;
+      const tw = isWillow ? 0.18 : 0.28;
+
+      spawn(vx, vy, life, r, col, g, drag, tw);
+
+      // crackle: spawn micro bursts later (sparkle pop)
+      if(isCrackle && Math.random()<0.10){
+        const cx = worldX, cy = worldY;
+        const sp2 = sp*0.28;
+        setTimeout(()=>{
+          const load3 = particleCount / cfg.maxParticles;
+          const s3 = clamp(1.0 - load3*0.6, 0.55, 1.0);
+          for(let k=0;k<20;k++){
+            const a2 = Math.random()*Math.PI*2;
+            addParticle({
+              x: cx, y: cy,
+              vx: Math.cos(a2)*sp2*s3,
+              vy: Math.sin(a2)*sp2*s3,
+              g: 13.6, drag: 0.985,
+              life: rand(0.28,0.62),
+              age: 0,
+              r: rand(1.0,1.8),
+              c: {h:38,s:95,l:60},
+              tw: 0.65,
+              kind: 'pop',
+              trail: newTrail(cx, cy),
+              microSeed: Math.random()*9999
+            });
+            particleCount++;
+            if(particleCount>=cfg.maxParticles) break;
+          }
+        }, 200 + Math.random()*220);
+      }
+    }
+
+    // gentle red packet dust sometimes, but respect load
+    if(Math.random()<0.45 && particleCount < cfg.maxParticles*0.88){
+      popToast(pick(blessings) + " 🧧");
+      const Np = Math.floor(22*scale);
+      for(let k=0;k<Np;k++){
+        addParticle({
+          x: worldX + rand(-6,6), y: worldY + rand(-2,2),
+          vx: rand(-1.0,1.0), vy: rand(1.0,3.2),
+          g: 7.8, drag: 0.992,
+          life: rand(0.8,1.4),
+          age: 0,
+          r: rand(1.2,2.0),
+          c: Math.random()<0.6 ? {h:350,s:95,l:58} : {h:38,s:95,l:60},
+          tw: 0.35,
+          kind: (Math.random()<0.45) ? 'packet' : 'spark',
+          trail: newTrail(worldX, worldY),
+          microSeed: Math.random()*9999
+        });
+        particleCount++;
+        if(particleCount>=cfg.maxParticles) break;
+      }
+    }
+  }
+
+  // ---------- Rendering: core + micro cluster + meteor trail ----------
+  function drawParticle(p, alpha){
+    const s = worldToScreen(p.x, p.y);
+
+    // Trail: draw a thin meteor line from history points
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    const col = p.c;
+    const trailA = 0.16 * alpha;
+    ctx.strokeStyle = hsl(col, trailA);
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    for(let i=0;i<p.trail.length;i++){
+      const tpt = p.trail[i];
+      const sp = worldToScreen(tpt.x, tpt.y);
+      if(i===0) ctx.moveTo(sp.x, sp.y);
+      else ctx.lineTo(sp.x, sp.y);
+    }
+    ctx.stroke();
+
+    // Core: larger bright dot
+    const coreR = p.r * 1.15;
+    ctx.fillStyle = hsl(col, 0.78*alpha);
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, coreR, 0, Math.PI*2);
+    ctx.fill();
+
+    // Halo: soft glow
+    ctx.fillStyle = hsl(col, 0.14*alpha);
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, coreR*4.6, 0, Math.PI*2);
+    ctx.fill();
+
+    // Micro cluster: several tiny points around the core (procedural, not extra particles)
+    const seed = p.microSeed;
+    const microN = 7 + ((seed*97)|0)%6;
+    for(let i=0;i<microN;i++){
+      const a = (seed*13.7 + i*2.4) % (Math.PI*2);
+      const rr = (0.9 + ((seed*31+i*7)%10)/10) * coreR * 1.35;
+      const mx = s.x + Math.cos(a)*rr*rand(0.65,1.0);
+      const my = s.y + Math.sin(a)*rr*rand(0.65,1.0);
+      const mr = rand(0.7,1.2);
+      ctx.fillStyle = hsl(col, (0.35 + 0.25*Math.random())*alpha);
+      ctx.beginPath();
+      ctx.arc(mx, my, mr, 0, Math.PI*2);
+      ctx.fill();
+    }
+
+    // packet look
+    if(p.kind==='packet'){
+      ctx.fillStyle = `rgba(255,45,85,${0.28*alpha})`;
+      ctx.fillRect(s.x-3.0, s.y-3.0, 6.0, 6.0);
+      ctx.strokeStyle = `rgba(247,209,107,${0.25*alpha})`;
+      ctx.strokeRect(s.x-3.0, s.y-3.0, 6.0, 6.0);
+    }
+
+    ctx.restore();
+  }
+
+  // ---------- Controls ----------
+  let auto = true;
+  let firing = false;
+  let pointer = { x: innerWidth*0.5, y: innerHeight*0.60 };
+
+  function setPointerFromEvent(e){
+    const t = e.touches ? e.touches[0] : e;
+    pointer.x = t.clientX;
+    pointer.y = t.clientY;
+  }
+
+  function requestBoomAtScreen(sx, sy){
+    const w = safeWorldFromScreen(sx, sy);
+    // We spawn a rocket that will explode exactly at target (in world space),
+    // so explosion always lands in frame.
+    launchTo(w);
+  }
+
+  addEventListener('pointerdown', (e)=>{
+    firing = true;
+    setPointerFromEvent(e);
+    requestBoomAtScreen(pointer.x, pointer.y);
+  });
+  addEventListener('pointermove', (e)=> setPointerFromEvent(e));
+  addEventListener('pointerup', ()=> firing = false);
+
+  addEventListener('touchstart', (e)=>{
+    firing = true;
+    setPointerFromEvent(e);
+    requestBoomAtScreen(pointer.x, pointer.y);
+  }, {passive:true});
+  addEventListener('touchmove', (e)=> setPointerFromEvent(e), {passive:true});
+  addEventListener('touchend', ()=> firing = false);
+
+  autoBtn.addEventListener('click', ()=>{
+    auto = !auto;
+    autoBtn.textContent = `自动表演：${auto ? "开" : "关"}`;
+    autoBtn.classList.toggle('primary', auto);
+    popToast(auto ? "开演 🎆" : "暂停表演");
+  });
+
+  shotBtn.addEventListener('click', ()=>{
+    const a = document.createElement('a');
+    a.download = `spring_fireworks_${Date.now()}.png`;
+    a.href = canvas.toDataURL('image/png');
+    a.click();
+    popToast("已截图 📸");
+  });
+
+  // ---------- Main loop ----------
+  let last = performance.now();
+  let autoTimer = 0;
+  let holdTimer = 0;
+
+  function tick(now){
+    const dt = Math.min(0.033, (now-last)/1000);
+    last = now;
+
+    // motion blur background
+    ctx.fillStyle = 'rgba(3,6,22,0.22)';
+    ctx.fillRect(0,0,innerWidth,innerHeight);
+
+    // stars
+    ctx.save();
+    for(const s of stars){
+      ctx.globalAlpha = s.a;
+      ctx.fillStyle = 'rgba(186,210,255,.9)';
+      ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, Math.PI*2); ctx.fill();
+    }
+    ctx.restore();
+
+    drawSkyline();
+
+    // auto show (spawn only if under rocket & particle limits)
+    if(auto && !firing){
+      autoTimer += dt;
+      if(autoTimer > cfg.autoEvery){
+        autoTimer = 0;
+        const sx = rand(cam.safePx, innerWidth - cam.safePx);
+        const sy = rand(innerHeight*0.22, innerHeight*0.62);
+        requestBoomAtScreen(sx, sy);
+      }
+    }
+
+    // hold to fire (rate limited)
+    if(firing){
+      holdTimer += dt;
+      const every = densityKey==='high' ? 0.18 : densityKey==='mid' ? 0.22 : 0.28;
+      if(holdTimer > every){
+        holdTimer = 0;
+        requestBoomAtScreen(
+          pointer.x + rand(-18,18),
+          pointer.y + rand(-18,18)
+        );
+      }
+    } else {
+      holdTimer = 0;
+    }
+
+    // update rockets: move along a curve towards target, then explode
+    for(let i=rockets.length-1;i>=0;i--){
+      const r = rockets[i];
+      r.t += dt;
+      const u = clamp(r.t / r.dur, 0, 1);
+      // ease-out
+      const e = 1 - Math.pow(1-u, 2.2);
+
+      // slight arc for nicer look
+      const arc = Math.sin(u*Math.PI) * 6.0;
+      r.x = r.x + (r.tx - r.x) * (0.10 + 0.18*dt*60);
+      r.y = (1-e)*r.y + e*r.ty + arc*0.02;
+
+      // draw rocket head + tail
+      const sp = worldToScreen(r.x, r.y);
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.fillStyle = 'rgba(247,209,107,.55)';
+      ctx.beginPath(); ctx.arc(sp.x, sp.y, 2.2, 0, Math.PI*2); ctx.fill();
+      ctx.restore();
+
+      if(u >= 1){
+        // explosion always inside world safe band, but also clamp to safe screen
+        const ex = clamp(r.tx, -cam.wx*0.46, cam.wx*0.46);
+        const ey = clamp(r.ty, 10, cam.wy-10);
+        explode(ex, ey, r.color, r.type);
+        rockets.splice(i,1);
+      }
+    }
+
+    // update particles
+    // compact array in place to maintain correct particleCount
+    let write = 0;
+    for(let i=0;i<particles.length;i++){
+      const p = particles[i];
+      p.age += dt;
+      p.life -= dt;
+      if(p.life <= 0) { particleCount--; continue; }
+
+      // physics
+      p.vx *= p.drag;
+      p.vy *= p.drag;
+      p.vy -= p.g * dt * 0.1; // world "up" is positive y; we subtract to pull down a bit
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+
+      // keep inside world bounds softly
+      p.x = clamp(p.x, -cam.wx*0.52, cam.wx*0.52);
+      p.y = clamp(p.y, -4, cam.wy+8);
+
+      // update trail
+      p.trail.pop();
+      p.trail.unshift({x:p.x, y:p.y});
+
+      // twinkle alpha
+      const baseA = clamp(p.life / 2.0, 0, 1);
+      const tw = p.tw ? (0.75 + 0.25*Math.sin((p.microSeed + now*0.012))) : 1;
+      const alpha = baseA * tw;
+
+      drawParticle(p, alpha);
+
+      particles[write++] = p;
+    }
+    particles.length = write;
+
+    // status line
+    statusEl.textContent = `火箭 ${rockets.length}/${cfg.maxRockets} · 粒子 ${particleCount}/${cfg.maxParticles} · 爆点永远在画面内`;
+
+    requestAnimationFrame(tick);
+  }
+
+  // kick
+  popToast("新年快乐 🎆");
+  requestAnimationFrame(tick);
+
+  // default density mid
+  setDensity('mid');
+
+})();
+</script>
+</body>
+</html>
